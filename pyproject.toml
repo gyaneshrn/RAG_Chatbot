@@ -1,0 +1,17 @@
+[project]
+name = "rag-marathon"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Gyanesh Ranjan", email = "gyaneshrn94@gmail.com" }
+]
+requires-python = ">=3.11,<3.14"
+dependencies = []
+
+[project.scripts]
+rag-marathon = "rag_marathon:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
