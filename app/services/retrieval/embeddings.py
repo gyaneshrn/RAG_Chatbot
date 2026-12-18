@@ -1,3 +1,4 @@
+import re
 import time
 import logfire
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -47,7 +48,7 @@ def _init():
         _model_type = "fallback"
 
 
-def get_embeddding_dim() -> int:
+def get_embedding_dim() -> int:
     """ Return the vector dimension for the active model. Call after _init(). """
     _init()
     return _GEMINI_DIM if _model_type == "gemini" else _FALLBACK_DIM
@@ -55,7 +56,6 @@ def get_embeddding_dim() -> int:
 
 def _embed_batch(batch: list[str]) -> list[list[float]]:
     if _model_type == "gemini":
-        # Exponential backoff: 1 s → 2 s → 4 s → 8 s (4 attempts total)
         for attempt in range(4):
             try:
                 return _active_model.embed_documents(batch)
@@ -63,7 +63,14 @@ def _embed_batch(batch: list[str]) -> list[list[float]]:
                 err = str(e).lower()
                 is_rate_limit = any(x in err for x in ("429", "rate", "quota", "resource_exhausted"))
                 if is_rate_limit and attempt < 3:
+                    retry_info = re.search(
+                        r"retryDelay['\"]?\s*:\s*['\"]?(\d+(?:\.\d+)?)s",
+                        str(e),
+                        re.IGNORECASE,
+                    )
                     wait = 2 ** attempt
+                    if retry_info:
+                        wait = max(wait, float(retry_info.group(1)))
                     logfire.warning(
                         f"Gemini rate limit hit — retrying in {wait}s "
                         f"(attempt {attempt + 1}/4)."
@@ -83,7 +90,7 @@ def embed_query(query: str) -> list[float]:
         return _active_model.embed_query(query)
     return _active_model.encode([query])[0].tolist()
 
-def _embed_texts(batch: list[str]) -> list[list[float]]:
+def embed_texts(texts: list[str]) -> list[list[float]]:
     _init()
     all_embeddings: list[list[float]] = []
     for i in range(0, len(texts), BATCH_SIZE):

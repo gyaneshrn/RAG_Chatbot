@@ -1,29 +1,30 @@
 import os
 import sys
-import uuid
 import json
+import hashlib
 import logfire
 
-from qdrant_client import QdrantClient
-from qdrant_client.http import models
-
 from app.config import settings
-from app.services.retrieval.embedding import embed_texts, get_embedding_dim
+from app.db.zilliz import collection_exists, create_collection, drop_collection, upsert
+from app.services.retrieval.embeddings import embed_texts, get_embedding_dim
 from app.ingestion.loaders.pdf import parse_pdf
 from app.ingestion.loaders.html import parse_html
 from app.ingestion.loaders.text import parse_text
 from app.ingestion.chunking.splitter import chunk_text
 
-logfire.configure(service_name="enterprise-ingestion-service")
+logfire.configure(
+    service_name="enterprise-ingestion-service",
+    send_to_logfire=True,
+)
 
 # Local folder where parsed + chunked JSON metadata is saved (replaces GCS processed bucket)
 PROCESSED_DATA_DIR = "processed_data"
 
-# Initialize Qdrant Client
-qdrant_client = QdrantClient(
-    url=settings.QDRANT_URL,
-    api_key=settings.QDRANT_API_KEY,
-)
+
+def _primary_key(file_path: str, chunk_index: int) -> int:
+    identity = f"{os.path.abspath(file_path)}:{chunk_index}".encode()
+    value = int.from_bytes(hashlib.blake2b(identity, digest_size=8).digest(), "big")
+    return value & ((1 << 63) - 1)
 
 
 def save_processed_locally(data: dict, source_type: str, filename: str) -> str:
@@ -38,8 +39,8 @@ def save_processed_locally(data: dict, source_type: str, filename: str) -> str:
 
 
 
-def process_file(file_path: str, filename: str, source_type: str):
-    """Parse → chunk → save locally → embed → index in Qdrant."""
+def process_file(file_path: str, filename: str, source_type: str) -> bool:
+    """Parse → chunk → save locally → embed → index in Zilliz Cloud."""
     with logfire.span("Processing File", file=filename, source=source_type):
         try:
             # 1. Extract text based on file extension
@@ -55,16 +56,16 @@ def process_file(file_path: str, filename: str, source_type: str):
                 full_text = parse_office(file_path)
             else:
                 logfire.warning(f"Skipping unsupported file type: {filename}")
-                return
+                return True
 
             if not full_text or not full_text.strip():
                 logfire.warning(f"No text extracted from {filename} — skipping.")
-                return
+                return True
 
             # 2. Chunk text
             chunks = chunk_text(full_text)
             if not chunks:
-                return
+                return True
 
             # 3. Save processed metadata locally
             processed_data = {
@@ -75,40 +76,32 @@ def process_file(file_path: str, filename: str, source_type: str):
             local_path = save_processed_locally(processed_data, source_type, filename)
             logfire.info(f"Saved processed data → {local_path}")
 
-            # 4. Embed and index in Qdrant
+            # 4. Embed and index in Zilliz Cloud
             with logfire.span("Vectorizing & Indexing"):
                 embeddings = embed_texts(chunks)
+                if len(embeddings) != len(chunks):
+                    raise RuntimeError(
+                        f"Expected {len(chunks)} embeddings for {filename}, "
+                        f"received {len(embeddings)}."
+                    )
                 points = [
-                    # models.PointStruct(
-                    #     id=str(uuid.uuid4()),
-                    #     vector=vector,
-                    #     payload={
-                    #         "text": chunk,
-                    #         "source": filename,
-                    #         "source_type": source_type,
-                    #     },
-                    # )
-                    """  for zillis cloud db """
                     {
-                        "id": str(uuid.uuid4()),
+                        "primary_key": _primary_key(file_path, index),
                         "vector": vector,
-                        "payload": {
-                            "text": chunk,
-                            "source": filename,
-                            "source_type": source_type,
-                        },
+                        "text": chunk,
+                        "source": filename,
+                        "source_type": source_type,
                     }
-                    for chunk, vector in zip(chunks, embeddings)
+                    for index, (chunk, vector) in enumerate(zip(chunks, embeddings))
                 ]
 
-                qdrant_client.upsert(
-                    collection_name=settings.QDRANT_COLLECTION,
-                    points=points,
-                )
-                logfire.info(f"Indexed {len(points)} points to Qdrant from {filename}.")
+                upsert(points)
+                logfire.info(f"Indexed {len(points)} points to Zilliz Cloud from {filename}.")
+            return True
 
         except Exception as e:
             logfire.error(f"Failed to process {filename}: {e}")
+            return False
 
 
 
@@ -117,37 +110,37 @@ def process_directory(dir_path: str, source_type: str):
     with logfire.span("Scanning Directory", path=dir_path, source=source_type):
         files = [f for f in os.listdir(dir_path) if os.path.isfile(os.path.join(dir_path, f))]
         logfire.info(f"Found {len(files)} files in {dir_path}.")
+        failed_files = []
         for filename in files:
-            process_file(os.path.join(dir_path, filename), filename, source_type)
+            if not process_file(os.path.join(dir_path, filename), filename, source_type):
+                failed_files.append(filename)
+        if failed_files:
+            raise RuntimeError(
+                f"Failed to ingest {len(failed_files)} file(s): {', '.join(failed_files)}"
+            )
 
 
 
 def run_universal_ingestion(base_dir: str, explicit_source_type: str = None, wipe: bool = False):
     """
     Scan base_dir, map sub-folders to source types, and ingest all documents.
-    Pass --wipe to drop and recreate the Qdrant collection before ingestion.
+    Pass --wipe to drop and recreate the Zilliz collection before ingestion.
     """
     with logfire.span("Universal Ingestion Started", base_directory=base_dir):
 
         # Wipe collection if requested
         if wipe:
             with logfire.span("Wiping Collection"):
-                if qdrant_client.collection_exists(settings.QDRANT_COLLECTION):
-                    qdrant_client.delete_collection(settings.QDRANT_COLLECTION)
-                    logfire.info(f"Collection '{settings.QDRANT_COLLECTION}' deleted.")
+                if collection_exists():
+                    drop_collection()
+                    logfire.info(f"Collection '{settings.ZILLIZ_COLLECTION}' deleted.")
 
         # Recreate collection — dimension resolved at runtime after embedding model probe
-        if not qdrant_client.collection_exists(settings.QDRANT_COLLECTION):
+        if not collection_exists():
             dim = get_embedding_dim()
-            qdrant_client.create_collection(
-                collection_name=settings.QDRANT_COLLECTION,
-                vectors_config=models.VectorParams(
-                    size=dim,
-                    distance=models.Distance.COSINE,
-                ),
-            )
+            create_collection(dim)
             logfire.info(
-                f"Created collection '{settings.QDRANT_COLLECTION}' "
+                f"Created collection '{settings.ZILLIZ_COLLECTION}' "
                 f"({dim}-dim, Cosine)."
             )
 
