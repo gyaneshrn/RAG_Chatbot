@@ -7,7 +7,13 @@ authors = [
     { name = "Gyanesh Ranjan", email = "gyaneshrn94@gmail.com" }
 ]
 requires-python = ">=3.11,<3.14"
-dependencies = []
+dependencies = [
+    "langchain-groq>=1.2.1",
+    "logfire>=6.2.0",
+    "portkey-ai>=2.3.4",
+    "pymilvus>=3.0.5",
+    "python-dotenv>=1.2.4",
+]
 
 [project.scripts]
 rag-marathon = "rag_marathon:main"
