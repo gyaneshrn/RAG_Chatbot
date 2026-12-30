@@ -12,6 +12,9 @@ class Settings:
     GROK_FREE_TEIR_MODEL = os.getenv("GROK_FREE_TEIR_MODEL")
     PORTKEY_API_KEY = os.getenv("PORTKEY_API_KEY")
 
+    GROQ_SLUG = os.getenv("GROQ_SLUG")
+    GROQ_SLUG_2 = os.getenv("GROQ_SLUG_2")
+    
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
     ZILLIZ_URI = os.getenv("ZILLIZ_URI")
     ZILLIZ_TOKEN = os.getenv("ZILLIZ_TOKEN")
