@@ -1,6 +1,6 @@
 import logfire
 from app.agents.state import AgentState
-from app.gateway import extract_cache_status, get_portkey_client
+from app.gateway.client import extract_cache_status, get_portkey_client
 
 
 def generate_node(state: AgentState):
